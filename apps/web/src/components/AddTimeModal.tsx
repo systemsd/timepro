@@ -8,7 +8,7 @@ import {
 } from '@/lib/api';
 import { Button, ChevronDownIcon, ClockIcon, Modal } from '@timepro/ui';
 import { pad } from '@/lib/format';
-import { manualTimeRange } from '@/lib/date';
+import { manualTimeRange, todayLocal } from '@/lib/date';
 
 const fmtDur = (secs: number) => {
   const s = Math.max(0, Math.round(secs));
@@ -20,21 +20,26 @@ const fmtDur = (secs: number) => {
 /**
  * "Add Offline Time" modal — record a block of time the agent never tracked
  * (e.g. worked with the app closed). Posts a manual `time_entry`; the server
- * enforces the RBAC + `time.allow_offline` gate, rejects overlaps/future times.
+ * enforces the RBAC + `time.allow_offline` gate, rejects overlaps/future times,
+ * and the closed-week lock (`time.lock_past_days`): with `minDate` the date is
+ * limited to [minDate, today], mirroring the server's 403 `time_locked`.
  */
 export function AddTimeModal({
   userId,
   defaultDate,
+  minDate,
   onClose,
   onSaved,
 }: {
   userId: string;
   defaultDate: string;
+  /** Earliest selectable date (closed-week lock); unset = unrestricted. */
+  minDate?: string;
   onClose: () => void;
   onSaved: () => void;
 }) {
   const [projects, setProjects] = useState<AssignableProject[]>([]);
-  const [date, setDate] = useState(defaultDate);
+  const [date, setDate] = useState(minDate && defaultDate < minDate ? todayLocal() : defaultDate);
   const [start, setStart] = useState('09:00');
   const [end, setEnd] = useState('17:00');
   const [projectId, setProjectId] = useState('');
@@ -93,7 +98,14 @@ export function AddTimeModal({
         <div className="et-group">
           <span className="et-label">Date</span>
           <div className="et-select">
-            <input type="date" value={date} aria-label="Date" onChange={(e) => setDate(e.target.value)} />
+            <input
+              type="date"
+              value={date}
+              aria-label="Date"
+              min={minDate}
+              max={minDate ? todayLocal() : undefined}
+              onChange={(e) => setDate(e.target.value)}
+            />
           </div>
         </div>
 

@@ -248,6 +248,13 @@ capped `entries[]`. `apps/api/src/routes/opscore.ts`).
   (project/description/trim), `POST /:id/split`, `DELETE /:id` (soft-delete), `GET /:id/history`. Every mutation
   is written to `audit_logs` via `lib/audit.ts`. RBAC mirrors screenshot-delete; employee self-edit is gated by
   the `time.allow_self_edit` setting (default on). Soft-deleted entries are filtered in `timeline`/`roster`/`me`.
+- **Closed-week lock (manual time: today + yesterday only).** `lib/time-lock.ts` `assertTimeUnlocked` runs in every
+  time-entry write (create/PATCH/split/DELETE): an employee — or a manager on their **own** time — can only touch
+  entries starting **yesterday or today** in the org's `time.lock_timezone` (default `Asia/Karachi`, never
+  client-supplied), and never in a closed week — weeks close Sunday midnight, so on **Monday only Monday** is open;
+  else 403 `time_locked`. Blocks month-end backfill. Admins, and
+  managers on their team, are exempt. `time.lock_past_days` (default ON, per-user overridable) switches it off.
+  Web hides edit/add on past days as a mirror only.
 - **Timeline groups screenshots under the activity whose time range contains them.** `routes/timeline.ts` builds
   the day's activities from entries that **overlap** the day (`started < dayEnd AND (ended IS NULL OR ended >=
   dayStart)` — not just ones that *started* in-window, else long-running/overnight entries' screenshots orphan),

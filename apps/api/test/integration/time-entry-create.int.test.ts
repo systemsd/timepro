@@ -80,6 +80,8 @@ describe('POST /v1/time-entries (manual backfill)', () => {
 
   it('an employee CAN add their own offline time once time.allow_offline is on (201)', async () => {
     expect((await setOrg(admin, 'time.allow_offline', true)).statusCode).toBe(200);
+    // Past days are locked for employees (time.lock_past_days) — see time-lock.int.test.ts.
+    expect((await setOrg(admin, 'time.lock_past_days', false)).statusCode).toBe(200);
     const res = await create(emp, { started_at: START, ended_at: END, description: 'Offline work' });
     expect(res.statusCode).toBe(201);
     expect(res.json()).toMatchObject({ user_id: emp, source: 'manual', is_manual: true });

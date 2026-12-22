@@ -7,6 +7,7 @@ import { requireAuth } from '../plugins/tenant';
 import { canView, forbid, isAdmin, visibleUsers, type VisibleUsers } from '../lib/access';
 import { getEffectiveForUser } from '../lib/settings';
 import { recordAudit } from '../lib/audit';
+import { assertTimeUnlocked } from '../lib/time-lock';
 
 /**
  * Editable timeline activities (the scrin.io "Edit Time" modal): change a time
@@ -180,6 +181,7 @@ export const timeEntryRoutes: FastifyPluginAsyncZod = async (app) => {
       const visible = await visibleUsers(req);
       return req.withTenantDb(async (tx) => {
         await authorizeWrite(tx, req.organizationId!, req.userId!, visible, targetUserId, OFFLINE_GATE);
+        await assertTimeUnlocked(tx, req.organizationId!, req.userId!, visible, targetUserId, [started]);
 
         if (body.project_id) {
           await assertProjectAssignable(tx, req.organizationId!, body.project_id, targetUserId);
@@ -281,6 +283,11 @@ export const timeEntryRoutes: FastifyPluginAsyncZod = async (app) => {
         }
 
         const newStarted = body.started_at ? new Date(body.started_at) : entry.startedAt;
+        // Past-day lock: the entry's current start AND its new start must be today.
+        await assertTimeUnlocked(tx, req.organizationId!, req.userId!, visible, entry.userId, [
+          entry.startedAt,
+          newStarted,
+        ]);
         const newEnded =
           body.ended_at !== undefined ? new Date(body.ended_at) : entry.endedAt;
         if (newEnded && newStarted.getTime() >= newEnded.getTime()) {
@@ -380,6 +387,7 @@ export const timeEntryRoutes: FastifyPluginAsyncZod = async (app) => {
       return req.withTenantDb(async (tx) => {
         const entry = await loadEntry(tx, req.organizationId!, req.params.id);
         await authorizeWrite(tx, req.organizationId!, req.userId!, visible, entry.userId, EDIT_GATE);
+        await assertTimeUnlocked(tx, req.organizationId!, req.userId!, visible, entry.userId, [entry.startedAt]);
 
         if (!entry.endedAt) {
           throw Object.assign(new Error('cannot split a running timer'), {
@@ -477,6 +485,7 @@ export const timeEntryRoutes: FastifyPluginAsyncZod = async (app) => {
       return req.withTenantDb(async (tx) => {
         const entry = await loadEntry(tx, req.organizationId!, req.params.id);
         await authorizeWrite(tx, req.organizationId!, req.userId!, visible, entry.userId, EDIT_GATE);
+        await assertTimeUnlocked(tx, req.organizationId!, req.userId!, visible, entry.userId, [entry.startedAt]);
 
         await tx
           .update(schema.timeEntries)

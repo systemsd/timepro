@@ -7,7 +7,7 @@ import { TopNav } from '@/components/TopNav';
 import { useSession } from '@/lib/useSession';
 import { CheckIcon, CloseIcon, PencilIcon, TrashIcon } from '@/components/icons';
 import { pad } from '@/lib/format';
-import { todayLocal, tzLabel } from '@/lib/date';
+import { editableFromLocal, todayLocal, tzLabel } from '@/lib/date';
 import {
   deleteScreenshot,
   getMyEffectiveSettings,
@@ -82,6 +82,7 @@ export default function TimelinePage() {
   const [allowSelfDelete, setAllowSelfDelete] = useState(false);
   const [allowSelfEdit, setAllowSelfEdit] = useState(false);
   const [allowOffline, setAllowOffline] = useState(false);
+  const [lockPastDays, setLockPastDays] = useState(true); // time.lock_past_days (default on)
   const [editing, setEditing] = useState<TimelineActivity | null>(null); // open Edit-Time modal
   const [addOpen, setAddOpen] = useState(false); // open Add-Offline-Time modal
   const [toast, setToast] = useState<string | null>(null); // transient bottom-left toast
@@ -92,10 +93,16 @@ export default function TimelinePage() {
   const isSelf = session?.user_id === userId;
   const canDeleteShots = session?.role !== 'employee' || (isSelf && allowSelfDelete);
   // editing activities mirrors the same RBAC, gated by time.allow_self_edit.
-  const canEditTime = session?.role !== 'employee' || (isSelf && allowSelfEdit);
+  // Closed-week lock (time.lock_past_days): an employee — or a manager on their
+  // own time — can only touch today + yesterday, never a closed week (on Monday,
+  // only Monday). Admins, and managers on their team, are exempt. The API
+  // enforces this (403 time_locked); this only hides the affordances.
+  const lockApplies = lockPastDays && (session?.role === 'employee' || (session?.role === 'manager' && isSelf));
+  const timeLocked = lockApplies && date < editableFromLocal();
+  const canEditTime = (session?.role !== 'employee' || (isSelf && allowSelfEdit)) && !timeLocked;
   // adding offline time: admin/manager for anyone they view; an employee for
   // themselves only when time.allow_offline is on. Mirrors the API gate.
-  const canAddOffline = session?.role !== 'employee' || (isSelf && allowOffline);
+  const canAddOffline = (session?.role !== 'employee' || (isSelf && allowOffline)) && !timeLocked;
 
   // all of the day's screenshots, flattened + chronological — for modal nav
   const allShots = (data?.activities ?? [])
@@ -126,12 +133,13 @@ export default function TimelinePage() {
   }, [checked, session, userId, date]);
 
   useEffect(() => {
-    if (!checked || !session || session.role !== 'employee') return;
+    if (!checked || !session || (session.role !== 'employee' && session.role !== 'manager')) return;
     getMyEffectiveSettings()
       .then((e) => {
         setAllowSelfDelete(!!e['screenshots.allow_self_delete']);
         setAllowSelfEdit(e['time.allow_self_edit'] !== false); // default on
         setAllowOffline(!!e['time.allow_offline']); // default off
+        setLockPastDays(e['time.lock_past_days'] !== false); // default on
       })
       .catch(() => { setAllowSelfDelete(false); setAllowSelfEdit(false); setAllowOffline(false); });
   }, [checked, session]);
@@ -442,6 +450,7 @@ export default function TimelinePage() {
         <AddTimeModal
           userId={userId}
           defaultDate={date}
+          minDate={lockApplies ? editableFromLocal() : undefined}
           onClose={() => setAddOpen(false)}
           onSaved={() => { setRefreshTick((t) => t + 1); setToast('Time added'); }}
         />

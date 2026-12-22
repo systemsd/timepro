@@ -25,6 +25,16 @@ export function weekStart(date: string): string {
   return addDays(date, -dow);
 }
 
+/**
+ * First local date an employee may still add/edit manual time on: yesterday,
+ * but never a closed (previous) week — on Monday only Monday is open. Mirrors
+ * the API's `editableFromMs` (which is authoritative, in the org timezone).
+ */
+export function editableFromLocal(): string {
+  const today = todayLocal();
+  return weekStart(today) === today ? today : addDays(today, -1);
+}
+
 export type Preset =
   | 'today' | 'yesterday' | 'this_week' | 'last_week'
   | 'this_month' | 'last_month' | 'this_year' | 'last_year';
