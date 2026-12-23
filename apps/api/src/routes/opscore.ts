@@ -6,6 +6,7 @@ import { asPlatform, getDb, schema } from '@timepro/db';
 import { loadConfig } from '../config';
 import { recordAudit } from '../lib/audit';
 import { tzOffsetMs } from '../lib/time-lock';
+import { placeManualEntry } from '../lib/manual-slot';
 
 /**
  * OpsCore-facing reporting API — the reverse direction of the directory sync.
@@ -404,8 +405,12 @@ export const opscoreRoutes: FastifyPluginAsyncZod = async (app) => {
           duration_seconds: z.number().int().min(60).max(24 * 3600),
           description: z.string().trim().min(1).max(500),
           timezone: z.string().min(1).max(64),
+          /** Idempotency key from OpsCore's form — a replay returns 200 with the
+           *  entry created the first time instead of adding a duplicate. */
+          request_id: z.string().regex(/^[A-Za-z0-9-]{8,64}$/).optional(),
         }),
         response: {
+          200: EntrySchema,
           201: EntrySchema,
           401: z.object({ error: z.string() }),
           404: z.object({ error: z.string() }),
@@ -440,8 +445,8 @@ export const opscoreRoutes: FastifyPluginAsyncZod = async (app) => {
       const dayEnd = localMidnight(d + 1);
       const now = Date.now();
       if (dayStart > now) return reply.code(422).send({ error: "Can't log time for a future date" });
-      const limit = Math.min(dayEnd, now);
       const dur = body.duration_seconds * 1000;
+      const clientEventId = body.request_id ? `opscore-manual-${body.request_id}` : `opscore-manual-${randomUUID()}`;
 
       const slug = loadConfig().OPSCORE_ORG_SLUG;
       const result = await asPlatform(async (tx) => {
@@ -471,6 +476,35 @@ export const opscoreRoutes: FastifyPluginAsyncZod = async (app) => {
           return { code: 404 as const, error: 'You have no TimePro account yet — open TimePro once from OpsCore, then try again' };
         }
 
+        // Idempotent replay: this request id already created an entry → return it.
+        const replay = async () => {
+          const [prior] = await tx
+            .select()
+            .from(schema.timeEntries)
+            .where(and(eq(schema.timeEntries.organizationId, org.id), eq(schema.timeEntries.clientEventId, clientEventId)))
+            .limit(1);
+          if (!prior) return null;
+          return {
+            code: 200 as const,
+            entry: {
+              id: prior.id,
+              opscore_employee_id: body.opscore_employee_id,
+              user_name: user.displayName ?? null,
+              started_at: prior.startedAt.toISOString(),
+              ended_at: prior.endedAt ? prior.endedAt.toISOString() : null,
+              is_running: prior.endedAt === null,
+              seconds: entrySeconds(prior.startedAt, prior.endedAt, now),
+              description: prior.description ?? null,
+              source: prior.source,
+              is_manual: prior.isManual,
+            },
+          };
+        };
+        if (body.request_id) {
+          const r = await replay();
+          if (r) return r;
+        }
+
         // The user's entries touching that day (running ones occupy up to now).
         const busy = await tx
           .select({ startedAt: schema.timeEntries.startedAt, endedAt: schema.timeEntries.endedAt })
@@ -487,17 +521,7 @@ export const opscoreRoutes: FastifyPluginAsyncZod = async (app) => {
           .orderBy(asc(schema.timeEntries.startedAt));
         const intervals = busy.map((b) => [b.startedAt.getTime(), b.endedAt ? b.endedAt.getTime() : now] as const);
 
-        // First gap of `dur` at or after `from`, ending by `limit`.
-        const findSlot = (from: number): number | null => {
-          let cursor = from;
-          for (const [s, e] of intervals) {
-            if (e <= cursor) continue;
-            if (s - cursor >= dur) break;
-            cursor = Math.max(cursor, e);
-          }
-          return cursor + dur <= limit ? cursor : null;
-        };
-        const start = findSlot(dayStart + 9 * 3600 * 1000) ?? findSlot(dayStart);
+        const start = placeManualEntry({ intervals, dayStart, dayEnd, now, durMs: dur });
         if (start === null) {
           return {
             code: 409 as const,
@@ -520,9 +544,17 @@ export const opscoreRoutes: FastifyPluginAsyncZod = async (app) => {
             isManual: true,
             // Internal-product time is never billable (same rule as timer/start).
             isBillable: task.productId ? false : true,
-            clientEventId: `opscore-manual-${randomUUID()}`,
+            clientEventId,
           })
+          // A concurrent replay of the same request id lost the race to the
+          // unique (org, client_event_id) index → nothing inserted.
+          .onConflictDoNothing()
           .returning();
+        if (!created) {
+          const r = await replay();
+          if (r) return r;
+          return { code: 409 as const, error: 'That entry was just saved — refresh to see it.' };
+        }
 
         await recordAudit(tx, {
           organizationId: org.id,
@@ -563,8 +595,8 @@ export const opscoreRoutes: FastifyPluginAsyncZod = async (app) => {
         };
       }, getDb());
 
-      if (result.code !== 201) return reply.code(result.code).send({ error: result.error });
-      return reply.code(201).send(result.entry);
+      if ('error' in result) return reply.code(result.code).send({ error: result.error ?? 'Request failed' });
+      return reply.code(result.code).send(result.entry);
     },
   );
 };
