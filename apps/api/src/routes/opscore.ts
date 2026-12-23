@@ -1,9 +1,11 @@
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
-import { and, desc, eq, gte, inArray, isNull, lt } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, or } from 'drizzle-orm';
 import { asPlatform, getDb, schema } from '@timepro/db';
 import { loadConfig } from '../config';
+import { recordAudit } from '../lib/audit';
+import { tzOffsetMs } from '../lib/time-lock';
 
 /**
  * OpsCore-facing reporting API — the reverse direction of the directory sync.
@@ -36,6 +38,8 @@ const EntrySchema = z.object({
   seconds: z.number().int().nonnegative(),
   description: z.string().nullable(),
   source: z.string(),
+  /** true for hand-entered time (TimePro offline time or OpsCore "Add manual time"). */
+  is_manual: z.boolean(),
 });
 
 const TaskSummarySchema = z.object({
@@ -160,6 +164,7 @@ export const opscoreRoutes: FastifyPluginAsyncZod = async (app) => {
             endedAt: schema.timeEntries.endedAt,
             description: schema.timeEntries.description,
             source: schema.timeEntries.source,
+            isManual: schema.timeEntries.isManual,
             opscoreEmployeeId: schema.users.opscoreEmployeeId,
             userName: schema.users.displayName,
           })
@@ -200,6 +205,7 @@ export const opscoreRoutes: FastifyPluginAsyncZod = async (app) => {
               seconds: secs,
               description: r.description ?? null,
               source: r.source,
+              is_manual: r.isManual,
             });
           }
         }
@@ -311,6 +317,7 @@ export const opscoreRoutes: FastifyPluginAsyncZod = async (app) => {
             endedAt: schema.timeEntries.endedAt,
             description: schema.timeEntries.description,
             source: schema.timeEntries.source,
+            isManual: schema.timeEntries.isManual,
             projectName: schema.projects.name,
             taskName: schema.tasks.name,
             opscoreTaskId: schema.tasks.opscoreTaskId,
@@ -346,6 +353,7 @@ export const opscoreRoutes: FastifyPluginAsyncZod = async (app) => {
               seconds: secs,
               description: r.description ?? null,
               source: r.source,
+              is_manual: r.isManual,
               project_name: r.projectName ?? null,
               task_name: r.taskName ?? null,
               opscore_task_id: r.opscoreTaskId ?? null,
@@ -366,6 +374,197 @@ export const opscoreRoutes: FastifyPluginAsyncZod = async (app) => {
             })),
         };
       }, getDb());
+    },
+  );
+
+  /**
+   * Manual time logged from OpsCore's task modal ("Add manual time").
+   *   POST /opscore/tasks/:opscore_task_id/manual-time
+   *
+   * OpsCore decides WHO may log (only the task's assignee, for themselves) before
+   * calling — this endpoint trusts the service key, like the reads above. It
+   * stores a normal `source='manual'` entry on the mirrored task, so the time
+   * counts everywhere TimePro time counts (task totals, reports, OpsCore
+   * payroll + overviews).
+   *
+   * OpsCore sends a date + duration, not a start/end. The entry is placed in the
+   * first free slot of that length on that day (from 09:00, else from midnight,
+   * never past now), so manual time can never overlap — and double-count —
+   * tracked time. No room → 409. Audited in `audit_logs` with the OpsCore actor.
+   */
+  app.post(
+    '/opscore/tasks/:opscore_task_id/manual-time',
+    {
+      schema: {
+        params: z.object({ opscore_task_id: z.string().min(1) }),
+        body: z.object({
+          opscore_employee_id: z.string().min(1),
+          actor_opscore_employee_id: z.string().min(1),
+          date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+          duration_seconds: z.number().int().min(60).max(24 * 3600),
+          description: z.string().trim().min(1).max(500),
+          timezone: z.string().min(1).max(64),
+        }),
+        response: {
+          201: EntrySchema,
+          401: z.object({ error: z.string() }),
+          404: z.object({ error: z.string() }),
+          409: z.object({ error: z.string() }),
+          422: z.object({ error: z.string() }),
+        },
+        tags: ['opscore'],
+      },
+    },
+    async (req, reply) => {
+      if (!isAuthorizedOpsCoreRequest(req)) {
+        return reply.code(401).send({ error: 'Unauthorized' });
+      }
+      const body = req.body;
+      const tz = body.timezone;
+      try {
+        new Intl.DateTimeFormat('en-US', { timeZone: tz });
+      } catch {
+        return reply.code(422).send({ error: 'Unknown timezone' });
+      }
+
+      // [start, end) of the requested day in the company timezone.
+      const [y, m, d] = body.date.split('-').map(Number) as [number, number, number];
+      const localMidnight = (dd: number) => {
+        const asUtc = Date.UTC(y, m - 1, dd);
+        let ms = asUtc - tzOffsetMs(tz, asUtc);
+        const off2 = tzOffsetMs(tz, ms);
+        if (asUtc - off2 !== ms) ms = asUtc - off2; // DST near midnight
+        return ms;
+      };
+      const dayStart = localMidnight(d);
+      const dayEnd = localMidnight(d + 1);
+      const now = Date.now();
+      if (dayStart > now) return reply.code(422).send({ error: "Can't log time for a future date" });
+      const limit = Math.min(dayEnd, now);
+      const dur = body.duration_seconds * 1000;
+
+      const slug = loadConfig().OPSCORE_ORG_SLUG;
+      const result = await asPlatform(async (tx) => {
+        const [org] = await tx
+          .select({ id: schema.organizations.id })
+          .from(schema.organizations)
+          .where(eq(schema.organizations.slug, slug))
+          .limit(1);
+        if (!org) return { code: 404 as const, error: 'TimePro is not set up yet' };
+
+        const [task] = await tx
+          .select({ id: schema.tasks.id, projectId: schema.tasks.projectId, productId: schema.tasks.productId })
+          .from(schema.tasks)
+          .where(and(eq(schema.tasks.organizationId, org.id), eq(schema.tasks.opscoreTaskId, req.params.opscore_task_id)))
+          .limit(1);
+        if (!task) {
+          return { code: 404 as const, error: "This task hasn't reached TimePro yet — try again in a few minutes" };
+        }
+
+        const people = await tx
+          .select({ id: schema.users.id, opscoreEmployeeId: schema.users.opscoreEmployeeId, displayName: schema.users.displayName })
+          .from(schema.users)
+          .where(inArray(schema.users.opscoreEmployeeId, [body.opscore_employee_id, body.actor_opscore_employee_id]));
+        const user = people.find((p) => p.opscoreEmployeeId === body.opscore_employee_id);
+        const actor = people.find((p) => p.opscoreEmployeeId === body.actor_opscore_employee_id);
+        if (!user) {
+          return { code: 404 as const, error: 'You have no TimePro account yet — open TimePro once from OpsCore, then try again' };
+        }
+
+        // The user's entries touching that day (running ones occupy up to now).
+        const busy = await tx
+          .select({ startedAt: schema.timeEntries.startedAt, endedAt: schema.timeEntries.endedAt })
+          .from(schema.timeEntries)
+          .where(
+            and(
+              eq(schema.timeEntries.organizationId, org.id),
+              eq(schema.timeEntries.userId, user.id),
+              isNull(schema.timeEntries.deletedAt),
+              lt(schema.timeEntries.startedAt, new Date(dayEnd)),
+              or(isNull(schema.timeEntries.endedAt), gt(schema.timeEntries.endedAt, new Date(dayStart))),
+            ),
+          )
+          .orderBy(asc(schema.timeEntries.startedAt));
+        const intervals = busy.map((b) => [b.startedAt.getTime(), b.endedAt ? b.endedAt.getTime() : now] as const);
+
+        // First gap of `dur` at or after `from`, ending by `limit`.
+        const findSlot = (from: number): number | null => {
+          let cursor = from;
+          for (const [s, e] of intervals) {
+            if (e <= cursor) continue;
+            if (s - cursor >= dur) break;
+            cursor = Math.max(cursor, e);
+          }
+          return cursor + dur <= limit ? cursor : null;
+        };
+        const start = findSlot(dayStart + 9 * 3600 * 1000) ?? findSlot(dayStart);
+        if (start === null) {
+          return {
+            code: 409 as const,
+            error: 'There is no free slot that long on that day — your tracked time already fills it. Pick a shorter duration or another day.',
+          };
+        }
+
+        const [created] = await tx
+          .insert(schema.timeEntries)
+          .values({
+            organizationId: org.id,
+            userId: user.id,
+            projectId: task.projectId ?? null,
+            productId: task.productId ?? null,
+            taskId: task.id,
+            description: body.description,
+            startedAt: new Date(start),
+            endedAt: new Date(start + dur),
+            source: 'manual',
+            isManual: true,
+            // Internal-product time is never billable (same rule as timer/start).
+            isBillable: task.productId ? false : true,
+            clientEventId: `opscore-manual-${randomUUID()}`,
+          })
+          .returning();
+
+        await recordAudit(tx, {
+          organizationId: org.id,
+          actorUserId: actor?.id ?? null,
+          actorType: actor ? 'user' : 'system',
+          action: 'time_entry.create',
+          targetType: 'time_entry',
+          targetId: created!.id,
+          metadata: {
+            created: {
+              user_id: user.id,
+              task_id: task.id,
+              started_at: new Date(start).toISOString(),
+              ended_at: new Date(start + dur).toISOString(),
+              description: body.description,
+            },
+            source: 'manual',
+            via: 'opscore',
+            opscore_task_id: req.params.opscore_task_id,
+            opscore_actor_employee_id: body.actor_opscore_employee_id,
+          },
+        });
+
+        return {
+          code: 201 as const,
+          entry: {
+            id: created!.id,
+            opscore_employee_id: body.opscore_employee_id,
+            user_name: user.displayName ?? null,
+            started_at: created!.startedAt.toISOString(),
+            ended_at: created!.endedAt ? created!.endedAt.toISOString() : null,
+            is_running: false,
+            seconds: body.duration_seconds,
+            description: created!.description ?? null,
+            source: created!.source,
+            is_manual: true,
+          },
+        };
+      }, getDb());
+
+      if (result.code !== 201) return reply.code(result.code).send({ error: result.error });
+      return reply.code(201).send(result.entry);
     },
   );
 };
